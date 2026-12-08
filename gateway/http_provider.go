@@ -40,8 +40,10 @@ func EnvironmentProviders() map[string]Provider {
 		p         Protocol
 		addr, key string
 	}{{Responses, "https://api.openai.com", "OPENAI_API_KEY"}, {Chat, "https://api.openai.com", "OPENAI_API_KEY"}, {Claude, "https://api.anthropic.com", "ANTHROPIC_API_KEY"}, {Gemini, "https://generativelanguage.googleapis.com", "GEMINI_API_KEY"}, {Qwen, "https://dashscope.aliyuncs.com", "DASHSCOPE_API_KEY"}} {
-		if v.p==Qwen && os.Getenv(v.key)==""{v.key="ALY_API_KEY"}
- out[string(v.p)] = &HTTPProvider{Protocol: v.p, BaseURL: v.addr, Key: os.Getenv(v.key), keyEnv: v.key}
+		if v.p == Qwen && os.Getenv(v.key) == "" {
+			v.key = "ALY_API_KEY"
+		}
+		out[string(v.p)] = &HTTPProvider{Protocol: v.p, BaseURL: v.addr, Key: os.Getenv(v.key), keyEnv: v.key}
 	}
 	return out
 }
@@ -130,15 +132,7 @@ func (p *HTTPProvider) Text(ctx context.Context, r TextRequest, live bool, emit 
 		}
 		return state.full(v)
 	}
-	scanner := bufio.NewScanner(res.Body)
-	scanner.Buffer(make([]byte, 4096), 8<<20)
-	var data []string
-	flush := func() error {
-		if len(data) == 0 {
-			return nil
-		}
-		line := strings.Join(data, "\n")
-		data = nil
+	err = readSSE(res.Body, 8<<20, func(line string) error {
 		if line == "[DONE]" {
 			state.done = true
 			return nil
@@ -148,27 +142,48 @@ func (p *HTTPProvider) Text(ctx context.Context, r TextRequest, live bool, emit 
 			return err
 		}
 		return state.delta(v)
-	}
-	for scanner.Scan() {
-		s := scanner.Text()
-		if s == "" {
-			if err := flush(); err != nil {
-				return err
-			}
-		} else if strings.HasPrefix(s, "data:") {
-			data = append(data, strings.TrimSpace(s[5:]))
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return err
-	}
-	if err := flush(); err != nil {
+	})
+	if err != nil {
 		return err
 	}
 	if !state.done {
 		return errors.New("incomplete upstream stream")
 	}
 	return state.finish()
+}
+
+// readSSE also dispatches the last data frame if the upstream closes after it.
+func readSSE(body io.Reader, limit int, event func(string) error) error {
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 4096), limit)
+	var data strings.Builder
+	flush := func() error {
+		if data.Len() == 0 {
+			return nil
+		}
+		err := event(strings.TrimSuffix(data.String(), "\n"))
+		data.Reset()
+		return err
+	}
+	for scanner.Scan() {
+		line := scanner.Text()
+		if line == "" {
+			if err := flush(); err != nil {
+				return err
+			}
+		} else if payload, ok := strings.CutPrefix(line, "data:"); ok {
+			payload = strings.TrimPrefix(payload, " ")
+			if data.Len()+len(payload)+1 > limit {
+				return errors.New("upstream SSE event too large")
+			}
+			data.WriteString(payload)
+			data.WriteByte('\n')
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return err
+	}
+	return flush()
 }
 func (p *HTTPProvider) payload(r TextRequest, live bool) (string, obj, error) {
 	path := ""
@@ -339,7 +354,6 @@ func (p *HTTPProvider) payload(r TextRequest, live bool) (string, obj, error) {
 		}
 	case Qwen:
 		path = "/api/v1/services/aigc/text-generation/generation"
-		b["input"] = obj{"messages": messages}
 		options = obj{"result_format": "message", "max_tokens": r.MaxTokens}
 		b["parameters"] = options
 		if live {
@@ -347,9 +361,17 @@ func (p *HTTPProvider) payload(r TextRequest, live bool) (string, obj, error) {
 		}
 		if r.Schema != nil {
 			options["response_format"] = obj{"type": "json_object"}
-			input := object(b["input"])
-			input["messages"] = append([]any{obj{"role": "system", "content": "Return JSON matching this schema: " + jsonText(r.Schema)}}, messages...)
+			messages = append([]any{obj{"role": "system", "content": "Return JSON matching this schema: " + jsonText(r.Schema)}}, messages...)
 		}
+		if r.Model == "qwen3.8-flash" {
+			path = "/api/v1/services/aigc/multimodal-generation/generation"
+			delete(options, "result_format")
+			for _, item := range messages {
+				m := object(item)
+				m["content"] = []any{obj{"text": m["content"]}}
+			}
+		}
+		b["input"] = obj{"messages": messages}
 	default:
 		return "", nil, errors.New("unsupported protocol")
 	}

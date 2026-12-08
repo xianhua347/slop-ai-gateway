@@ -15,6 +15,10 @@ func TestHTTPGateway(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer upstream-test" {
 			t.Error("wrong upstream identity")
 		}
+		if r.URL.Path == "/v1/images/generations" {
+			io.WriteString(w, `{"data":[{"url":"https://example.org/test.png"}]}`)
+			return
+		}
 		if r.Header.Get("Accept") == "text/event-stream" {
 			io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\ndata: {\"type\":\"response.completed\"}\n\n")
 			return
@@ -34,7 +38,11 @@ func TestHTTPGateway(t *testing.T) {
 		code            int
 		contains        string
 	}{
-		{"", "/v1/text", "{}", 401, "invalid virtual key"}, {"test-virtual", "/v1/text", `{"model":"openai/no","prompt":"test"}`, 403, "Forbidden"}, {"test-virtual", "/v1/text", `{"model":"assistant","prompt":"test","tenant":"other"}`, 400, "invalid JSON"}, {"test-virtual", "/v1/text", `{"model":"assistant","prompt":"test"}`, 200, `"text":"ok"`}, {"test-virtual", "/v1/text/stream", `{"model":"assistant","prompt":"test"}`, 200, `"type":"text"`}, {"test-virtual", "/v1/agents/run", `{"session":"x","prompt":"test"}`, 200, "workflow_done"},
+		{"", "/v1/text", "{}", 401, "invalid virtual key"}, {"test-virtual", "/v1/text", `{"model":"openai/no","prompt":"test"}`, 403, "Forbidden"}, {"test-virtual", "/v1/text", `{"model":"assistant","prompt":"test","tenant":"other"}`, 400, "invalid JSON"}, {"test-virtual", "/v1/text", `{"model":"assistant","prompt":"test"}`, 200, `"text":"ok"`}, {"test-virtual", "/v1/text/stream", `{"model":"assistant","prompt":"test"}`, 200, `"type":"text"`}, {"test-virtual", "/v1/agents/run", `{"session":"x","prompt":"test"}`, 200, "chain_done"},
+		{"test-virtual", "/v1/text", `{"model":"assistant","prompt":"test","stream":true}`, 200, "data: "},
+		{"test-virtual", "/v1/images", `{"model":"assistant","prompt":"test","stream":true}`, 200, `"type":"image_completed"`},
+		{"test-virtual", "/v1/images", `{"model":"assistant","prompt":"test","stream":false}`, 200, `[{"url":`},
+		{"test-virtual", "/v1/agents/run", `{"prompt":"test","stream":false}`, 200, `{"text":"ok"`},
 	} {
 		r := httptest.NewRequest("POST", c.path, strings.NewReader(c.body))
 		r.Header.Set("Authorization", "Bearer "+c.key)

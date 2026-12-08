@@ -13,7 +13,7 @@ func TestLiveText(t *testing.T) {
 	if os.Getenv("SLOP_TEST_LIVE") != "1" {
 		t.Skip("set SLOP_TEST_LIVE=1 to call upstreams")
 	}
-	for _, c := range []struct{ model, key string }{{"openai/gpt-4.1-mini", "OPENAI_API_KEY"}, {"openai-chat/gpt-4.1-mini", "OPENAI_API_KEY"}, {"qwen/qwen-turbo", "ALY_API_KEY"}, {"gemini/gemini-2.5-flash", "GEMINI_API_KEY"}} {
+	for _, c := range []struct{ model, key string }{{"openai/gpt-4.1-mini", "OPENAI_API_KEY"}, {"openai-chat/gpt-4.1-mini", "OPENAI_API_KEY"}, {"qwen/qwen3.8-flash", "ALY_API_KEY"}, {"gemini/gemini-2.5-flash", "GEMINI_API_KEY"}} {
 		t.Run(c.model, func(t *testing.T) {
 			if os.Getenv(c.key) == "" && !(c.key == "ALY_API_KEY" && os.Getenv("DASHSCOPE_API_KEY") != "") {
 				t.Fatalf("missing runtime binding %s", c.key)

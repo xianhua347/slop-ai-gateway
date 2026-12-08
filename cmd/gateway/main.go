@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/xianhua347/slop-ai-gateway/agent"
+	"github.com/xianhua347/slop-ai-gateway/ai"
 	"github.com/xianhua347/slop-ai-gateway/gateway"
 	"io"
 	"log/slog"
@@ -41,7 +42,7 @@ type agentConfig struct {
 type server struct {
 	client      *gateway.Client
 	keys        map[[32]byte]string
-	flow        agent.Workflow
+	flow        *ai.Chain
 	agentAccess map[string]bool
 	store       *database
 }
@@ -89,12 +90,12 @@ func buildServer(cfg settings, providers map[string]gateway.Provider, store *dat
 		}
 		slog.Info("model call", "tenant", o.TenantID, "request_id", o.RequestID, "agent", o.AgentID, "model", o.Model, "input_tokens", o.Usage.Input, "output_tokens", o.Usage.Output, "estimated_usd", o.EstimatedUSD, "duration", o.Duration, "cached", o.CacheHit, "ok", o.Err == nil)
 	}})
-	var agents []agent.Agent
+	var steps []ai.ChainStep
 	for _, spec := range cfg.Agents {
 		if spec.Name == "" || spec.Model == "" || spec.MaxSteps < 0 || spec.MaxSteps > 64 {
 			return nil, errors.New("invalid agent configuration")
 		}
-		a := agent.Agent{Name: spec.Name, Model: spec.Model, Instructions: spec.Instructions, MaxSteps: spec.MaxSteps}
+		a := ai.AgentConfig{Name: spec.Name, Model: spec.Model, Instructions: spec.Instructions, MaxSteps: spec.MaxSteps}
 		for _, endpoint := range spec.MCPServers {
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			tools, err := agent.MCPTools(ctx, endpoint, nil)
@@ -104,19 +105,32 @@ func buildServer(cfg settings, providers map[string]gateway.Provider, store *dat
 			}
 			a.Tools = append(a.Tools, tools...)
 		}
-		agents = append(agents, a)
-	}
-	flow := agent.Workflow{Agents: agents, Memory: &agent.LocalMemory{}, OnEvent: func(ctx context.Context, e agent.Event) {
-		switch e.Type {
-		case "agent_start", "agent_end", "agent_error", "tool_call", "tool_result":
-			m := gateway.MetadataFrom(ctx)
-			slog.Info("agent event", "type", e.Type, "agent", e.Agent, "tenant", m.TenantID, "request_id", m.RequestID)
+		// Persisted console configurations historically use one model call by default.
+		if a.MaxSteps == 0 {
+			a.MaxSteps = 1
 		}
-	}}
-	if store != nil {
-		flow.Memory = store
+		steps = append(steps, a)
+	}
+	var flow *ai.Chain
+	if len(steps) > 0 {
+		var memory agent.Memory = &agent.LocalMemory{}
+		if store != nil {
+			memory = store
+		}
+		var err error
+		flow, err = ai.NewChain(ai.ChainConfig{Steps: steps, Memory: memory, OnEvent: logAgentEvent})
+		if err != nil {
+			return nil, err
+		}
 	}
 	return &server{c, keys, flow, agentAccess, store}, nil
+}
+func logAgentEvent(ctx context.Context, e agent.Event) {
+	switch e.Type {
+	case "agent_start", "agent_end", "agent_error", "tool_call", "tool_result":
+		m := gateway.MetadataFrom(ctx)
+		slog.Info("agent event", "type", e.Type, "agent", e.Agent, "tenant", m.TenantID, "request_id", m.RequestID)
+	}
 }
 func fail(w http.ResponseWriter, err error) {
 	code := http.StatusBadGateway
@@ -186,7 +200,7 @@ func (s *server) routes() http.Handler {
 					return
 				}
 			}
-			if live {
+			if live || req.Stream {
 				events(w, gateway.StreamText(r.Context(), req).Events())
 				return
 			}
@@ -201,11 +215,18 @@ func (s *server) routes() http.Handler {
 	api.HandleFunc("POST /v1/text", text(false))
 	api.HandleFunc("POST /v1/text/stream", text(true))
 	api.HandleFunc("POST /v1/images", func(w http.ResponseWriter, r *http.Request) {
-		var req gateway.ImageRequest
+		var req struct {
+			gateway.ImageRequest
+			Stream bool `json:"stream"`
+		}
 		if !decode(w, r, &req) {
 			return
 		}
-		imgs, err := gateway.GenerateImage(r.Context(), req)
+		if req.Stream {
+			events(w, gateway.StreamImage(r.Context(), req.ImageRequest))
+			return
+		}
+		imgs, err := gateway.GenerateImage(r.Context(), req.ImageRequest)
 		if err != nil {
 			fail(w, err)
 			return
@@ -217,15 +238,27 @@ func (s *server) routes() http.Handler {
 			fail(w, gateway.ErrDenied)
 			return
 		}
-		var req struct{ Session, Prompt string }
+		var req struct {
+			Session, Prompt string
+			Stream          *bool `json:"stream"`
+		}
 		if !decode(w, r, &req) {
 			return
 		}
-		if len(s.flow.Agents) == 0 || req.Prompt == "" {
+		if s.flow == nil || req.Prompt == "" {
 			http.Error(w, "configured agents and a prompt required", 400)
 			return
 		}
-		events(w, s.flow.Run(r.Context(), req.Session, req.Prompt))
+		if req.Stream == nil || *req.Stream {
+			events(w, s.flow.StreamSession(r.Context(), req.Session, req.Prompt))
+			return
+		}
+		result, err := s.flow.RunSession(r.Context(), req.Session, req.Prompt)
+		if err != nil {
+			fail(w, err)
+			return
+		}
+		reply(w, result)
 	})
 	return mux
 }

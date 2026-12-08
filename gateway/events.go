@@ -93,7 +93,13 @@ func (s *parser) chat(v obj, delta bool) error {
 	if err := s.text("reasoning", m["reasoning_content"]); err != nil {
 		return err
 	}
-	if err := s.text("text", m["content"]); err != nil {
+	if parts := list(m["content"]); s.protocol == Qwen && parts != nil {
+		for _, part := range parts {
+			if err := s.text("text", object(part)["text"]); err != nil {
+				return err
+			}
+		}
+	} else if err := s.text("text", m["content"]); err != nil {
 		return err
 	}
 	for i, item := range list(m["tool_calls"]) {

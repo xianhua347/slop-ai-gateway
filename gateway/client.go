@@ -9,7 +9,6 @@ import (
 	"math"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -68,7 +67,6 @@ func New(cfg Config) *Client {
 var ErrDenied = errors.New("model access denied")
 var ErrLimit = errors.New("tenant quota exceeded")
 var ErrInvalid = errors.New("invalid request")
-var ErrStepLimit = errors.New("tool step limit reached")
 
 func (c *Client) route(ctx context.Context, model string) (Provider, string, Policy, error) {
 	if alias, ok := c.cfg.Aliases[model]; ok {
@@ -145,35 +143,31 @@ func (c *Client) notify(o Observation, start time.Time, err error) {
 	}
 }
 func (c *Client) stream(ctx context.Context, request TextRequest, live bool) Stream {
-	var consumed atomic.Bool
-	return Stream{func(y func(Event, error) bool) {
-		if consumed.Swap(true) {
-			y(Event{}, errors.New("stream already consumed"))
-			return
-		}
+	return NewStream(func(y func(Event, error) bool) {
 		r := request
 		r.Messages = append([]Message(nil), request.Messages...)
 		if r.Prompt != "" {
 			r.Messages = append(r.Messages, Message{Role: "user", Content: r.Prompt})
 			r.Prompt = ""
 		}
-		if len(r.Messages) == 0 || r.MaxSteps < 0 || r.MaxSteps > 64 || r.MaxTokens < 0 || r.MaxTokens > 1<<20 {
+		if len(r.Messages) == 0 || r.MaxTokens < 0 || r.MaxTokens > 1<<20 {
 			y(Event{}, ErrInvalid)
 			return
 		}
 		if r.MaxTokens == 0 {
 			r.MaxTokens = 1024
 		}
-		if r.MaxSteps == 0 {
-			r.MaxSteps = 1
-		}
-		handlers := map[string]Tool{}
-		for _, t := range r.Tools {
-			if t.Name == "" || handlers[t.Name].Run != nil || t.Run == nil {
+		seen := make(map[string]bool, len(r.Tools))
+		for _, tool := range r.Tools {
+			if tool.Name == "" || seen[tool.Name] {
 				y(Event{}, ErrInvalid)
 				return
 			}
-			handlers[t.Name] = t
+			seen[tool.Name] = true
+		}
+		if err := ctx.Err(); err != nil {
+			y(Event{}, err)
+			return
 		}
 		p, id, policy, err := c.route(ctx, r.Model)
 		if err != nil {
@@ -182,65 +176,16 @@ func (c *Client) stream(ctx context.Context, request TextRequest, live bool) Str
 		}
 		route := r.Model
 		r.Model = id
-		for step := 0; step < r.MaxSteps; step++ {
-			if err := ctx.Err(); err != nil {
-				y(Event{}, err)
-				return
+		err = c.step(ctx, p, r, route, live, policy, func(e Event) error {
+			if !y(e, nil) {
+				return errStop
 			}
-			if step > 0 && !y(Event{Type: "step_start"}, nil) {
-				return
-			}
-			var calls []Call
-			var body strings.Builder
-			err = c.step(ctx, p, r, route, live, policy, func(e Event) error {
-				if !y(e, nil) {
-					return errStop
-				}
-				switch e.Type {
-				case "text":
-					body.WriteString(e.Text)
-				case "tool_call":
-					calls = append(calls, *e.Call)
-				}
-				return nil
-			})
-			if err != nil {
-				if !errors.Is(err, errStop) {
-					y(Event{}, err)
-				}
-				return
-			}
-			if len(calls) == 0 || r.MaxSteps == 1 {
-				return
-			}
-			if step+1 == r.MaxSteps {
-				y(Event{}, ErrStepLimit)
-				return
-			}
-			r.Messages = append(r.Messages, Message{Role: "assistant", Content: body.String(), Calls: calls})
-			for _, call := range calls {
-				t, ok := handlers[call.Name]
-				if !ok {
-					y(Event{}, fmt.Errorf("unknown tool %q", call.Name))
-					return
-				}
-				v, err := t.Run(ctx, json.RawMessage(call.Arguments))
-				if err != nil {
-					y(Event{}, err)
-					return
-				}
-				b, err := json.Marshal(v)
-				if err != nil {
-					y(Event{}, err)
-					return
-				}
-				r.Messages = append(r.Messages, Message{Role: "tool", Name: t.Name, CallID: call.ID, Content: string(b)})
-				if !y(Event{Type: "tool_result", Call: &call, Text: string(b)}, nil) {
-					return
-				}
-			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, errStop) {
+			y(Event{}, err)
 		}
-	}}
+	})
 }
 
 var errStop = errors.New("consumer stopped")
@@ -258,7 +203,7 @@ func (c *Client) step(ctx context.Context, p Provider, r TextRequest, route stri
 		return err
 	}
 	key := sha256.Sum256(b)
-	cacheable := c.cfg.CacheTTL > 0 && !live && len(r.Tools) == 0 && len(r.ProviderOptions) == 0
+	cacheable := c.cfg.CacheTTL > 0 && !r.SkipCache && !live && len(r.Tools) == 0 && len(r.ProviderOptions) == 0
 	if cacheable {
 		c.mu.Lock()
 		e := c.cache[key]
@@ -307,8 +252,11 @@ func (c *Client) step(ctx context.Context, p Provider, r TextRequest, route stri
 	}
 	return err
 }
-func (c *Client) image(ctx context.Context, r ImageRequest) (imgs []Image, err error) {
-	if r.Prompt == "" {
+func (c *Client) image(ctx context.Context, r ImageRequest, preview func(Image) error) (imgs []Image, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(r.Prompt) == "" {
 		return nil, ErrInvalid
 	}
 	p, id, policy, err := c.route(ctx, r.Model)
@@ -324,7 +272,11 @@ func (c *Client) image(ctx context.Context, r ImageRequest) (imgs []Image, err e
 		return nil, err
 	}
 	r.Model = id
-	imgs, err = p.Image(ctx, r)
+	if provider, ok := p.(ImageStreamProvider); ok && preview != nil {
+		imgs, err = provider.StreamImages(ctx, r, preview)
+	} else {
+		imgs, err = p.Image(ctx, r)
+	}
 	count := len(imgs)
 	if errors.Is(err, ErrCapability) || errors.Is(err, ErrInvalid) || errors.Is(err, errUnbilled) {
 		err = errors.Join(err, finish(Usage{}, 0))

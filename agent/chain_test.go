@@ -21,15 +21,22 @@ func TestHandoffAndMemory(t *testing.T) {
 	m := &LocalMemory{}
 	ctx := gateway.WithMetadata(gateway.WithClient(context.Background(), gateway.New(gateway.Config{Providers: map[string]gateway.Provider{"p": e}})), gateway.Metadata{TenantID: "a"})
 	var log []string
-	w := Workflow{Agents: []Agent{{Name: "author", Model: "p/m"}, {Name: "editor", Model: "p/m"}}, Memory: m, OnEvent: func(ctx context.Context, ev Event) { log = append(log, ev.Type) }}
+	chain := Chain{
+		Steps: []Step{
+			Agent{Name: "author", Model: "p/m"}.AsStep(),
+			Agent{Name: "editor", Model: "p/m"}.AsStep(),
+		},
+		Memory:  m,
+		OnEvent: func(ctx context.Context, ev Event) { log = append(log, ev.Type) },
+	}
 	var events []string
-	for ev, err := range w.Run(ctx, "s", "write") {
+	for ev, err := range chain.StreamSession(ctx, "s", "write") {
 		if err != nil {
 			t.Fatal(err)
 		}
 		events = append(events, ev.Type)
 	}
-	if len(events) != 7 || len(log) != 6 || events[6] != "workflow_done" || e.requests[1].Messages[1].Content != "author" {
+	if len(events) != 7 || len(log) != 6 || events[6] != "chain_done" || e.requests[1].Messages[1].Content != "author" {
 		t.Fatalf("%v %v", events, log)
 	}
 	s, _ := m.Load(ctx, Session{"a", "s"})
@@ -43,7 +50,7 @@ func TestHandoffAndMemory(t *testing.T) {
 	if !errors.Is(m.Save(ctx, Session{"a", "s"}, 0, nil), ErrConflict) {
 		t.Fatal("stale write")
 	}
-	for range w.Run(ctx, "s", "stop") {
+	for range chain.StreamSession(ctx, "s", "stop") {
 		break
 	}
 	after, _ := m.Load(ctx, Session{"a", "s"})

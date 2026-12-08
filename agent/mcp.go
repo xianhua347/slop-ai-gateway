@@ -7,7 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/xianhua347/slop-ai-gateway/gateway"
+
 	"io"
 	"net/http"
 	"strings"
@@ -99,7 +99,7 @@ func (m *mcp) rpc(ctx context.Context, method string, params any, notify bool, o
 }
 
 // MCPTools discovers tools on a trusted Streamable HTTP server. A custom client may supply authentication.
-func MCPTools(ctx context.Context, endpoint string, client *http.Client) ([]gateway.Tool, error) {
+func MCPTools(ctx context.Context, endpoint string, client *http.Client) ([]Tool, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
@@ -115,7 +115,7 @@ func MCPTools(ctx context.Context, endpoint string, client *http.Client) ([]gate
 	if err := m.rpc(ctx, "notifications/initialized", map[string]any{}, true, nil); err != nil {
 		return nil, err
 	}
-	var tools []gateway.Tool
+	var tools []Tool
 	params := map[string]any{}
 	seen := map[string]bool{}
 	for {
@@ -130,7 +130,7 @@ func MCPTools(ctx context.Context, endpoint string, client *http.Client) ([]gate
 			return nil, err
 		}
 		for _, d := range page.Tools {
-			tools = append(tools, gateway.Tool{Name: d.Name, Description: d.Description, Parameters: d.InputSchema, Run: func(ctx context.Context, args json.RawMessage) (any, error) {
+			tools = append(tools, Tool{Name: d.Name, Description: d.Description, Parameters: d.InputSchema, Run: func(ctx context.Context, args json.RawMessage) (any, error) {
 				var result map[string]any
 				err := m.rpc(ctx, "tools/call", map[string]any{"name": d.Name, "arguments": args}, false, &result)
 				if result["isError"] == true && err == nil {

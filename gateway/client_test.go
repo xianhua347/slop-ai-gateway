@@ -20,40 +20,19 @@ func (f *fakeProvider) Text(_ context.Context, r TextRequest, _ bool, y func(Eve
 func (f *fakeProvider) Image(context.Context, ImageRequest) ([]Image, error) {
 	return nil, ErrCapability
 }
-func TestReActAndObject(t *testing.T) {
-	type input struct {
-		Count int `json:"count" description:"Quantity"`
-	}
-	type answer struct {
-		Total int `json:"total"`
-	}
-	tool, err := NewTool("double", "double an integer", func(ctx context.Context, in input) (int, error) { return in.Count * 2, nil })
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tool.Run(context.Background(), []byte(`{}`)); err == nil {
-		t.Fatal("missing tool argument")
-	}
-	f := &fakeProvider{fn: func(r TextRequest, y func(Event) error) error {
-		if r.Schema["properties"] == nil || r.Tools[0].Parameters["required"] == nil {
-			t.Fatal("missing schema")
+
+// A gateway call stops after the provider requests a tool. The caller owns the next turn.
+func TestGatewayReturnsPendingCall(t *testing.T) {
+	f := &fakeProvider{fn: func(r TextRequest, emit func(Event) error) error {
+		if len(r.Tools) != 1 || r.Tools[0].Name != "double" {
+			t.Fatal(r.Tools)
 		}
-		if len(r.Messages) == 1 {
-			if err := y(Event{Type: "text", Text: "checking"}); err != nil {
-				return err
-			}
-			return y(Event{Type: "tool_call", Call: &Call{ID: "1", Name: "double", Arguments: `{"count":3}`}})
-		}
-		m := r.Messages[len(r.Messages)-1]
-		if m.Content != "6" || m.Role != "tool" || m.CallID != "1" {
-			t.Fatalf("%+v", m)
-		}
-		return y(Event{Type: "text", Text: `{"total":6}`})
+		return emit(Event{Type: "tool_call", Call: &Call{ID: "1", Name: "double", Arguments: `{"count":3}`}})
 	}}
 	ctx := WithClient(context.Background(), New(Config{Providers: map[string]Provider{"test": f}}))
-	got, err := GenerateObject[answer](ctx, TextRequest{Model: "test/m", Prompt: "double", Tools: []Tool{tool}, MaxSteps: 2})
-	if err != nil || got.Total != 6 || f.calls.Load() != 2 {
-		t.Fatalf("%+v %v", got, err)
+	result, err := GenerateText(ctx, TextRequest{Model: "test/m", Prompt: "double", Tools: []ToolDefinition{{Name: "double", Parameters: map[string]any{"type": "object"}}}})
+	if err != nil || len(result.Calls) != 1 || result.Calls[0].Name != "double" || f.calls.Load() != 1 {
+		t.Fatal(result, err, f.calls.Load())
 	}
 }
 func TestTenantIsolationAndQuota(t *testing.T) {

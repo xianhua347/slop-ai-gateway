@@ -117,3 +117,22 @@ func TestTruncatedStream(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestQwenFlashMultimodalText(t *testing.T) {
+	p := HTTPProvider{Protocol: Qwen}
+	r := TextRequest{Model: "qwen3.8-flash", Messages: []Message{{Role: "user", Content: "hello"}}}
+	path, body, err := p.payload(r, true)
+	if err != nil || path != "/api/v1/services/aigc/multimodal-generation/generation" {
+		t.Fatalf("route %q: %v", path, err)
+	}
+	msg := first(object(body["input"])["messages"])
+	if first(msg["content"])["text"] != "hello" || object(body["parameters"])["incremental_output"] != true {
+		t.Fatalf("unexpected payload: %v", body)
+	}
+	var text string
+	parser := parser{protocol: Qwen, emit: func(e Event) error { text += e.Text; return nil }}
+	choice := obj{"message": obj{"content": []any{obj{"text": "one"}, obj{"text": "two"}}}, "finish_reason": "stop"}
+	if err := parser.delta(obj{"output": obj{"choices": []any{choice}}}); err != nil || text != "onetwo" || !parser.done {
+		t.Fatalf("text %q: %v", text, err)
+	}
+}
